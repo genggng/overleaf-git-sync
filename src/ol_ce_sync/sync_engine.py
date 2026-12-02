@@ -142,6 +142,14 @@ class SyncEngine:
                 allow_unrelated_histories=is_git_repo or has_existing_content,
             )
             ensure_default_gitignore(self.repo_root)
+            if (self.repo_root / ".gitignore").exists():
+                git_ops.run_git(self.repo_root, ["add", "--", ".gitignore"])
+                if git_ops.has_staged_changes(self.repo_root):
+                    git_ops.run_git(
+                        self.repo_root,
+                        ["commit", "-m", "chore: configure default .gitignore for ol-sync"],
+                        identity=True,
+                    )
             head = git_ops.head_commit(self.repo_root)
             self._write_metadata(config.sync.last_synced_file, head)
             self._write_metadata(config.sync.last_remote_snapshot_file, remote_commit)
@@ -209,10 +217,17 @@ class SyncEngine:
                 info("Skipping freshness pull because --fast was set.")
             else:
                 info("Running freshness pull before push...")
-                freshness_snapshot = self._pull_no_lock(config, backend)
+                freshness_snapshot = self._pull_no_lock(
+                    config,
+                    backend,
+                    require_clean=config.git.require_clean_worktree_before_push,
+                )
                 if git_ops.has_unresolved_conflicts(self.repo_root):
                     raise SyncConflictError(git_ops.conflicted_files(self.repo_root))
-                if git_ops.has_dirty_worktree(self.repo_root):
+                if (
+                    config.git.require_clean_worktree_before_push
+                    and git_ops.has_dirty_worktree(self.repo_root)
+                ):
                     raise DirtyWorktreeError(
                         "Freshness pull staged newer remote changes. "
                         "Review and commit them before push."
@@ -271,16 +286,10 @@ class SyncEngine:
                     backend,
                     verification_snapshot,
                     plan=plan,
+                    compare_ref="HEAD" if not config.git.require_clean_worktree_before_push else None,
                 )
                 info("Verification succeeded.")
 
-                git_ops.import_snapshot_to_branch(
-                    self.repo_root,
-                    verification_snapshot,
-                    branch=config.git.remote_branch,
-                    patterns=patterns,
-                    message="overleaf: snapshot after push",
-                )
                 synced_commit = git_ops.head_commit(self.repo_root)
                 git_ops.force_branch_to_ref(
                     self.repo_root,
@@ -409,10 +418,18 @@ class SyncEngine:
         self,
         config: Config,
         backend: OverleafBackend,
+        *,
+        require_clean: bool = True,
     ) -> Path:
         backend.authenticate()
-        git_ops.require_clean_worktree(self.repo_root)
+        if require_clean:
+            git_ops.require_clean_worktree(self.repo_root)
         patterns = self._ignore_patterns(config)
+        previous_remote_commit = (
+            git_ops.head_commit(self.repo_root, config.git.remote_branch)
+            if git_ops.branch_exists(self.repo_root, config.git.remote_branch)
+            else None
+        )
         snapshot_dir = self._download_snapshot(config, backend)
         info(f"Importing remote snapshot into {config.git.remote_branch}...")
         remote_commit = git_ops.import_snapshot_to_branch(
@@ -431,6 +448,18 @@ class SyncEngine:
             self._write_metadata(config.sync.last_synced_file, git_ops.head_commit(self.repo_root))
             info("Pull completed; local branch already matches the latest remote snapshot.")
             return snapshot_dir
+        if (
+            not require_clean
+            and previous_remote_commit is not None
+            and not git_ops.has_diff_between(self.repo_root, previous_remote_commit, remote_commit)
+        ):
+            self._write_metadata(config.sync.last_remote_snapshot_file, remote_commit)
+            info(
+                "Pull completed; the remote snapshot has no new content. "
+                "Local committed changes remain ahead of Overleaf."
+            )
+            return snapshot_dir
+        git_ops.require_clean_worktree(self.repo_root)
         info(
             f"Staging {config.git.remote_branch} into {git_ops.current_branch(self.repo_root)}..."
         )
@@ -482,7 +511,7 @@ class SyncEngine:
         snapshot_dir = self._download_snapshot(config, backend)
         uploaded_path = snapshot_dir / op.path
         uploaded = uploaded_path.read_bytes() if uploaded_path.exists() else None
-        expected = (self.repo_root / op.path).read_bytes()
+        expected = git_ops.read_ref_blob(self.repo_root, "HEAD", op.path)
         if uploaded != expected:
             raise VerificationError(f"Rename fallback upload verification failed for {op.path}")
         backend.delete_path(config.project.project_id, op.old_path)
@@ -494,7 +523,7 @@ class SyncEngine:
         path: str,
         is_text: bool,
     ) -> None:
-        content = (self.repo_root / path).read_bytes()
+        content = git_ops.read_ref_blob(self.repo_root, "HEAD", path)
         if is_text:
             backend.write_text_file(config.project.project_id, path, content.decode("utf-8"))
         else:
@@ -511,7 +540,7 @@ class SyncEngine:
                 raise ConfigError(f"Push source is not a regular file: {op.path}")
             if op.is_text:
                 try:
-                    path.read_bytes().decode("utf-8")
+                    git_ops.read_ref_blob(self.repo_root, "HEAD", op.path).decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise ConfigError(
                         f"Text file is not valid UTF-8: {op.path}. "
@@ -557,7 +586,10 @@ class SyncEngine:
             return updated
         if operation.old_path is not None:
             updated.pop(operation.old_path, None)
-        updated[operation.path] = file_sha256(self.repo_root / operation.path)
+        from hashlib import sha256
+        updated[operation.path] = sha256(
+            git_ops.read_ref_blob(self.repo_root, "HEAD", operation.path)
+        ).hexdigest()
         return updated
 
     def _push_journal(self) -> PushJournal:
@@ -581,12 +613,15 @@ class SyncEngine:
         snapshot_dir: Path,
         *,
         plan: Iterable[PushOperation] | None = None,
+        compare_ref: str | None = None,
     ) -> None:
         push_plan = tuple(plan or ())
         retries = 3 if push_plan else 0
         delay = 0.5
         for attempt in range(retries + 1):
-            diff = self._snapshot_diff_against_local(config, snapshot_dir)
+            diff = self._snapshot_diff_against_local(
+                config, snapshot_dir, compare_ref=compare_ref
+            )
             if not diff.has_changes:
                 return
             if attempt < retries and self._can_retry_verification(diff, push_plan):
@@ -607,9 +642,18 @@ class SyncEngine:
             return False
         return set(diff.added).issubset(deleted_paths)
 
-    def _snapshot_diff_against_local(self, config: Config, snapshot_dir: Path):
+    def _snapshot_diff_against_local(
+        self,
+        config: Config,
+        snapshot_dir: Path,
+        *,
+        compare_ref: str | None = None,
+    ):
         patterns = self._ignore_patterns(config)
-        expected = git_ops.worktree_sync_hashes(self.repo_root, patterns)
+        if compare_ref is not None:
+            expected = git_ops.ref_tree_hashes(self.repo_root, compare_ref, patterns)
+        else:
+            expected = git_ops.worktree_sync_hashes(self.repo_root, patterns)
         actual = collect_tree_hashes(snapshot_dir, patterns)
         return compare_trees(expected, actual)
 

@@ -341,6 +341,14 @@ def ref_tree_hashes(repo: Path, ref: str, patterns: list[str]) -> dict[str, str]
     }
 
 
+def read_ref_blob(repo: Path, ref: str, path: str) -> bytes:
+    return _read_blob(repo, f"{ref}:{path}")
+
+
+def _has_git_identity(repo: Path) -> bool:
+    return run_git(repo, ["var", "GIT_COMMITTER_IDENT"], check=False).returncode == 0
+
+
 def _read_blob(repo: Path, object_id: str) -> bytes:
     cmd = ["git", "cat-file", "blob", object_id]
     result = subprocess.run(cmd, cwd=repo, capture_output=True, check=False)
@@ -380,7 +388,7 @@ def merge_branch(
         args = ["merge", "--no-commit", "--no-ff", branch]
     if allow_unrelated_histories:
         args.append("--allow-unrelated-histories")
-    result = run_git(repo, args, check=False)
+    result = run_git(repo, args, check=False, identity=not _has_git_identity(repo))
     if result.returncode != 0:
         files = conflicted_files(repo)
         if files:

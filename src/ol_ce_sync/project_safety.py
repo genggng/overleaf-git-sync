@@ -32,10 +32,9 @@ def validate_local_project_tree(repo_root: Path) -> None:
                     f"Unsupported nested Git repository: {relative}. "
                     "Move it outside the Overleaf project before syncing."
                 )
-            if path.is_file():
-                mode = path.stat().st_mode
-                if not stat.S_ISREG(mode):
-                    raise ConfigError(f"Unsupported special filesystem entry: {relative}")
+            mode = path.lstat().st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                raise ConfigError(f"Unsupported special filesystem entry: {relative}")
 
     if git_ops.is_git_repo(repo_root):
         gitlinks = git_ops.gitlink_paths(repo_root)

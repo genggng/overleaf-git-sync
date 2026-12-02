@@ -119,6 +119,10 @@ class OverleafController {
 
   async refreshProjects() {
     this.projects = await discoverProjects();
+    const activeRoots = new Set(this.projects.map((project) => project.root.fsPath));
+    for (const root of this.statuses.keys()) {
+      if (!activeRoots.has(root)) this.statuses.delete(root);
+    }
     this.tree.setProjects(this.projects);
     await vscode.commands.executeCommand(
       "setContext", "overleafGitSync.hasProject", this.projects.length > 0,
@@ -172,7 +176,9 @@ class OverleafController {
           this.tree.setStatus(project, undefined, message);
         }
       }));
-      this.updateStatusBar();
+      if (this.running.size === 0) {
+        this.updateStatusBar();
+      }
     } finally {
       this.refreshingStatus = false;
       if (this.refreshQueued) {
