@@ -16,9 +16,7 @@ from ol_ce_sync.diff import build_push_plan
 from ol_ce_sync.errors import (
     BackendError,
     ConfigError,
-    DirtyWorktreeError,
     OlSyncError,
-    VerificationError,
 )
 from ol_ce_sync.project_safety import validate_local_project_tree
 from ol_ce_sync.snapshot import safe_extract_zip
@@ -107,7 +105,10 @@ def test_bug_cli_ignores_dry_run_default(tmp_path: Path, monkeypatch: pytest.Mon
     backend = prepare_repo(repo, {"main.tex": b"v1\n"})
     cfg_path = repo / ".ol-sync" / "config.toml"
     cfg_path.write_text(
-        cfg_path.read_text(encoding="utf-8").replace("dry_run_default = false", "dry_run_default = true"),
+        cfg_path.read_text(encoding="utf-8").replace(
+            "dry_run_default = false",
+            "dry_run_default = true",
+        ),
         encoding="utf-8",
     )
     write(repo / "main.tex", "v2\n")
@@ -142,7 +143,10 @@ def test_bug_rename_synced_to_ignored_leaves_orphan_on_remote(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    backend = prepare_repo(repo, {"main.tex": b"hello\n", "draft.tex": b"unique draft content 12345\n"})
+    backend = prepare_repo(
+        repo,
+        {"main.tex": b"hello\n", "draft.tex": b"unique draft content 12345\n"},
+    )
     (repo / "draft.tex").rename(repo / "draft.log")  # *.log is in ignore.patterns
     commit_all(repo, "rename synced to ignored")
     monkeypatch.setattr("ol_ce_sync.sync_engine.create_backend", lambda config: backend)
@@ -214,14 +218,14 @@ def test_bug_project_safety_misses_fifo(tmp_path: Path) -> None:
         validate_local_project_tree(repo)
 
 
-# 8. utils/text.py misclassifies valid UTF-8 file as binary when multi-byte char crosses 4096 boundary
+# 8. utils/text.py misclassifies valid UTF-8 as binary when a multi-byte char crosses byte 4096
 def test_bug_utf8_char_crossing_4096_classified_as_binary() -> None:
     # 4095 ASCII bytes + 3-byte Chinese character '中' (E4 B8 AD) -> split at byte 4096!
-    content = (b"a" * 4095) + "中文配置\n".encode("utf-8")
+    content = (b"a" * 4095) + "中文配置\n".encode()
     assert is_text_path("config.yaml", content) is True
 
 
-# 9. safe_extract_zip misses case-folding collision on parent directories (Figures/a.png vs figures/b.png)
+# 9. safe_extract_zip misses case-folding collision on parent dirs (Figures/a.png vs figures/b.png)
 def test_bug_safe_extract_zip_misses_parent_dir_case_collision(tmp_path: Path) -> None:
     archive_path = tmp_path / "snapshot.zip"
     with zipfile.ZipFile(archive_path, "w") as archive:
@@ -249,7 +253,9 @@ def test_bug_http_backend_move_path_collides_with_source_sibling(
         ],
     )
     folder_b = HttpEntity(id="fb", name="b", type="folder", path="b", children=[])
-    root = HttpEntity(id="root", name="rootFolder", type="folder", path="", children=[folder_a, folder_b])
+    root = HttpEntity(
+        id="root", name="rootFolder", type="folder", path="", children=[folder_a, folder_b]
+    )
     backend._tree_cache = root
 
     # Track real folder contents in simulated Overleaf server
@@ -269,7 +275,7 @@ def test_bug_http_backend_move_path_collides_with_source_sibling(
         elif path.endswith("/move"):
             entity_id = path.split("/")[-2]
             dest_fid = payload["folder_id"]
-            for fid, contents in folders.items():
+            for _fid, contents in folders.items():
                 if entity_id in contents:
                     name = contents[entity_id]
                     if name in folders[dest_fid].values():
@@ -292,7 +298,9 @@ def test_bug_auth_status_fails_without_host_before_init(
     repo = tmp_path / "repo"
     repo.mkdir()
     session_file = repo / ".ol-sync" / "session.json"
-    session_from_cookie_header("http://example.test", "default", "sharelatex.sid=abc").save(session_file)
+    session_from_cookie_header(
+        "http://example.test", "default", "sharelatex.sid=abc"
+    ).save(session_file)
     monkeypatch.chdir(repo)
 
     class FakeStatus:
@@ -418,7 +426,9 @@ def test_bug_http_backend_move_path_double_collision_uses_temp_name(
             HttpEntity(id="d3", name="foo.tex", type="doc", path="b/foo.tex"),
         ],
     )
-    root = HttpEntity(id="root", name="rootFolder", type="folder", path="", children=[folder_a, folder_b])
+    root = HttpEntity(
+        id="root", name="rootFolder", type="folder", path="", children=[folder_a, folder_b]
+    )
     backend._tree_cache = root
     folders = {"fa": {"d1": "foo.tex", "d2": "bar.tex"}, "fb": {"d3": "foo.tex"}}
 
@@ -436,7 +446,7 @@ def test_bug_http_backend_move_path_double_collision_uses_temp_name(
         elif path.endswith("/move"):
             entity_id = path.split("/")[-2]
             dest_fid = payload["folder_id"]
-            for fid, contents in folders.items():
+            for _fid, contents in folders.items():
                 if entity_id in contents:
                     name = contents[entity_id]
                     if name in folders[dest_fid].values():

@@ -35,7 +35,7 @@ from ol_ce_sync.errors import (
 from ol_ce_sync.journal import PushJournal
 from ol_ce_sync.lock import SyncLock
 from ol_ce_sync.project_safety import validate_local_project_tree
-from ol_ce_sync.snapshot import collect_tree_hashes, compare_trees, file_sha256
+from ol_ce_sync.snapshot import collect_tree_hashes, compare_trees
 from ol_ce_sync.utils.files import atomic_write_text
 from ol_ce_sync.utils.logging import info, warn
 
@@ -286,7 +286,9 @@ class SyncEngine:
                     backend,
                     verification_snapshot,
                     plan=plan,
-                    compare_ref="HEAD" if not config.git.require_clean_worktree_before_push else None,
+                    compare_ref=(
+                        "HEAD" if not config.git.require_clean_worktree_before_push else None
+                    ),
                 )
                 info("Verification succeeded.")
 
