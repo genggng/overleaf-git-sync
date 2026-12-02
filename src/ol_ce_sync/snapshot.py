@@ -48,6 +48,17 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
             normalized = normalize_project_path(member.filename)
             if not normalized:
                 continue
+            parts = normalized.split("/")
+            for depth in range(1, len(parts)):
+                prefix = "/".join(parts[:depth])
+                prefix_key = unicodedata.normalize("NFC", prefix).casefold()
+                prev_prefix = collision_keys.get(prefix_key)
+                if prev_prefix is not None and prev_prefix != prefix:
+                    raise OlSyncError(
+                        "Remote snapshot contains paths that collide on common local filesystems: "
+                        f"{prev_prefix!r} and {prefix!r}"
+                    )
+                collision_keys[prefix_key] = prefix
             collision_key = unicodedata.normalize("NFC", normalized).casefold()
             previous = collision_keys.get(collision_key)
             if previous is not None and previous != normalized:

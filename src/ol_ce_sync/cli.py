@@ -114,7 +114,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "pull":
             engine.pull(wait=args.wait)
         elif args.command == "push":
-            engine.push(dry_run=args.dry_run, fast=args.fast, wait=args.wait)
+            engine.push(
+                dry_run=True if args.dry_run else None,
+                fast=args.fast,
+                wait=args.wait,
+            )
         elif args.command == "recover":
             engine.recover(wait=args.wait)
         elif args.command == "status":
@@ -259,7 +263,10 @@ def handle_auth(args) -> None:
         return
 
     if args.auth_command == "status":
-        host = _host_from_args(args)
+        try:
+            host = _host_from_args(args)
+        except OlSyncError:
+            host = load_auth_session(session_file).host
         auth_session = load_auth_session(session_file, expected_host=host)
         ssl_verify = False if args.insecure else auth_session.ssl_verify
         session = auth_session.build_requests_session(ssl_verify=ssl_verify)

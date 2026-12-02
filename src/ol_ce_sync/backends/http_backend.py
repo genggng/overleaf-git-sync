@@ -69,11 +69,14 @@ class HttpBackend:
             f"/project/{project_id}/download/zip",
             stream=True,
         )
-        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    tmp.write(chunk)
-            zip_path = Path(tmp.name)
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        tmp.write(chunk)
+                zip_path = Path(tmp.name)
+        finally:
+            response.close()
         try:
             try:
                 safe_extract_zip(zip_path, dest_dir)
@@ -159,24 +162,52 @@ class HttpBackend:
         new_name = PurePosixPath(new_path).name
         parent = self.create_folder(project_id, "" if new_parent == "." else new_parent)
 
-        if entity.name != new_name:
+        old_parent = PurePosixPath(entity.path).parent.as_posix()
+        target_parent = PurePosixPath(new_path).parent.as_posix()
+        needs_rename = entity.name != new_name
+        needs_move = old_parent != target_parent
+
+        def do_rename(name: str) -> None:
             self._request(
                 "POST",
                 f"/project/{project_id}/{entity.type}/{entity.id}/rename",
-                json={"name": new_name, "source": "editor"},
+                json={"name": name, "source": "editor"},
                 csrf_project_id=project_id,
             )
-            entity.name = new_name
+            entity.name = name
 
-        old_parent = PurePosixPath(entity.path).parent.as_posix()
-        target_parent = PurePosixPath(new_path).parent.as_posix()
-        if old_parent != target_parent:
+        def do_move() -> None:
             self._request(
                 "POST",
                 f"/project/{project_id}/{entity.type}/{entity.id}/move",
                 json={"folder_id": parent.id, "source": "editor"},
                 csrf_project_id=project_id,
             )
+
+        if needs_rename and needs_move:
+            source_folder = self._find_folder(
+                project_id, "" if old_parent == "." else old_parent
+            )
+            source_has_new = (
+                source_folder is not None
+                and self._child_named(source_folder, new_name) is not None
+            )
+            target_has_old = self._child_named(parent, entity.name) is not None
+            if not source_has_new:
+                do_rename(new_name)
+                do_move()
+            elif not target_has_old:
+                do_move()
+                do_rename(new_name)
+            else:
+                temp_name = f".ol-move-{int(time.time() * 1000)}-{new_name}"
+                do_rename(temp_name)
+                do_move()
+                do_rename(new_name)
+        elif needs_rename:
+            do_rename(new_name)
+        elif needs_move:
+            do_move()
         self._tree_cache = None
 
     def _write_file(self, project_id: str, path: str, content: bytes) -> None:
@@ -192,7 +223,20 @@ class HttpBackend:
             self._tree_cache = None
             return
         if existing.type == "folder":
-            raise BackendError(f"Cannot replace folder with file: {normalized}")
+            refreshed = self._find_entity(project_id, normalized, refresh=True)
+            if refreshed is not None and refreshed.type == "folder":
+                if refreshed.children:
+                    raise BackendError(f"Cannot replace non-empty folder with file: {normalized}")
+                self._request(
+                    "DELETE",
+                    f"/project/{project_id}/folder/{refreshed.id}",
+                    json={},
+                    csrf_project_id=project_id,
+                )
+                self._tree_cache = None
+                self._upload_new_file(project_id, parent.id, file_name, content)
+                self._tree_cache = None
+                return
 
         temp_name = f".ol-upload-{int(time.time() * 1000)}-{file_name}"
         backup_name = f".ol-backup-{int(time.time() * 1000)}-{file_name}"

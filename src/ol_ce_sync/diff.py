@@ -33,15 +33,35 @@ def build_push_plan(
         status = row[0]
         if status.startswith("R"):
             old_path, path = row[1], row[2]
+            old_ignored = is_ignored(old_path, patterns)
+            new_ignored = is_ignored(path, patterns)
+            if old_ignored and new_ignored:
+                continue
+            if old_ignored and not new_ignored:
+                status = "A"
+                old_path = None
+            elif not old_ignored and new_ignored:
+                status = "D"
+                path = old_path
+                old_path = None
+        elif status.startswith("C"):
+            path = row[2]
+            old_path = None
+            status = "A"
+            if is_ignored(path, patterns):
+                continue
         else:
             path = row[1]
             old_path = None
-        if is_ignored(path, patterns) or (old_path and is_ignored(old_path, patterns)):
-            continue
+            if is_ignored(path, patterns):
+                continue
         content = None
         if not status.startswith("D"):
-            target = repo / path
-            content = target.read_bytes() if target.exists() else b""
+            try:
+                content = git_ops.read_ref_blob(repo, head, path)
+            except Exception:
+                target = repo / path
+                content = target.read_bytes() if target.exists() else b""
         operations.append(
             PushOperation(
                 status=status,
@@ -50,6 +70,13 @@ def build_push_plan(
                 is_text=is_text_path(path, content),
             )
         )
+    def _op_priority(op: PushOperation) -> int:
+        if op.status == "D":
+            return 0
+        if op.status.startswith("R"):
+            return 1
+        return 2
+    operations.sort(key=_op_priority)
     return operations
 
 

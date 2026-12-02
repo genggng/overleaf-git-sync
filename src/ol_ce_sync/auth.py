@@ -86,6 +86,7 @@ class AuthSession:
                 cookie.value,
                 domain=cookie.domain,
                 path=cookie.path,
+                secure=cookie.secure,
             )
         return session
 

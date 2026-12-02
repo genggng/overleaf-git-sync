@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 from pathlib import Path
 
 TEXT_EXTENSIONS = {".tex", ".bib", ".sty", ".cls", ".bst", ".md", ".txt", ".csv"}
@@ -14,8 +15,9 @@ def is_probably_binary_bytes(content: bytes) -> bool:
     if not content:
         return False
     sample = content[:4096]
+    decoder = codecs.getincrementaldecoder("utf-8")()
     try:
-        sample.decode("utf-8")
+        decoder.decode(sample, final=len(content) <= 4096)
     except UnicodeDecodeError:
         return True
     return False
