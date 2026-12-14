@@ -8,6 +8,7 @@ import tempfile
 import time
 import zipfile
 from base64 import b64encode
+from hashlib import sha256
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlencode, urlparse
@@ -18,10 +19,12 @@ from websocket import WebSocketException, create_connection
 from ol_ce_sync.auth import extract_csrf_token, load_auth_session, normalize_host
 from ol_ce_sync.backends.base import ProjectTree, TreeEntry
 from ol_ce_sync.config import Config
-from ol_ce_sync.errors import BackendError, UnsupportedBackendOperation
+from ol_ce_sync.errors import BackendError, RemoteChangedError, UnsupportedBackendOperation
 from ol_ce_sync.snapshot import safe_extract_zip
 from ol_ce_sync.utils.logging import warn
 from ol_ce_sync.utils.paths import normalize_project_path
+
+RATE_LIMIT_MAX_WAIT_SECONDS = 180.0
 
 
 @dataclass
@@ -68,6 +71,7 @@ class HttpBackend:
             "GET",
             f"/project/{project_id}/download/zip",
             stream=True,
+            retry_rate_limit=True,
         )
         try:
             with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
@@ -96,12 +100,26 @@ class HttpBackend:
                 entries.append(TreeEntry(path=entity.path, is_dir=entity.type == "folder"))
         return ProjectTree(entries=tuple(entries))
 
-    def write_text_file(self, project_id: str, path: str, content: str) -> None:
+    def write_text_file(
+        self,
+        project_id: str,
+        path: str,
+        content: str,
+        *,
+        expected_sha256: str | None = None,
+    ) -> None:
         normalized = normalize_project_path(path)
         existing = self._find_entity(project_id, normalized, refresh=True)
         if existing is not None and existing.type == "doc":
-            self._write_text_doc_via_ot(project_id, existing, content)
+            self._write_text_doc_via_ot(
+                project_id, existing, content, expected_sha256=expected_sha256
+            )
             return
+        if expected_sha256 is not None:
+            raise RemoteChangedError(
+                f"Overleaf document {normalized} disappeared before it could be updated. "
+                "No change was written."
+            )
         self._write_file(project_id, normalized, content.encode("utf-8"))
 
     def upload_binary_file(self, project_id: str, path: str, content: bytes) -> None:
@@ -296,6 +314,8 @@ class HttpBackend:
         project_id: str,
         entity: HttpEntity,
         content: str,
+        *,
+        expected_sha256: str | None = None,
     ) -> None:
         socket = None
         try:
@@ -332,6 +352,16 @@ class HttpBackend:
                 )
 
             current = "\n".join(self._decode_overleaf_line(line) for line in lines)
+            # The diff below is computed against the live text, so any collaborator
+            # edit made after the caller's baseline would be silently overwritten.
+            if (
+                expected_sha256 is not None
+                and sha256(current.encode("utf-8")).hexdigest() != expected_sha256
+            ):
+                raise RemoteChangedError(
+                    f"Overleaf document {entity.path} changed after the push baseline "
+                    "was captured. No change was written."
+                )
             operation = self._text_replacement_operation(current, content)
             if not operation:
                 return
@@ -350,12 +380,13 @@ class HttpBackend:
                 socket,
                 2,
                 "applyOtUpdate",
-                [entity.id, {"v": version, "op": operation}],
+                # project-history rejects text updates without a `doc` id.
+                [entity.id, {"doc": entity.id, "v": version, "op": operation}],
             )
             if applied and applied[0] is not None:
                 raise BackendError(f"Overleaf rejected the text update: {applied[0]}")
             self._wait_for_text_content(project_id, entity, content)
-        except (BackendError, UnsupportedBackendOperation):
+        except (BackendError, RemoteChangedError, UnsupportedBackendOperation):
             raise
         except (WebSocketException, OSError, ValueError, KeyError, TypeError) as exc:
             raise BackendError(
@@ -654,6 +685,7 @@ class HttpBackend:
         csrf_project_id = kwargs.pop("csrf_project_id", None)
         headers = kwargs.pop("headers", {})
         allow_redirects = kwargs.pop("allow_redirects", False)
+        retry_rate_limit = kwargs.pop("retry_rate_limit", False)
         headers = {
             "Accept": "application/json, text/plain, */*",
             "Referer": f"{self.host}/project/{csrf_project_id or self.config.project.project_id}",
@@ -661,17 +693,32 @@ class HttpBackend:
         }
         if csrf_project_id is not None:
             headers["x-csrf-token"] = self._get_csrf_token(csrf_project_id)
-        try:
-            response = session.request(
-                method,
-                f"{self.host}{path}",
-                headers=headers,
-                timeout=self.timeout,
-                allow_redirects=allow_redirects,
-                **kwargs,
-            )
-        except requests.RequestException as exc:
-            raise BackendError(f"Overleaf HTTP {method} {path} failed: {exc}") from exc
+        waited = 0.0
+        while True:
+            try:
+                response = session.request(
+                    method,
+                    f"{self.host}{path}",
+                    headers=headers,
+                    timeout=self.timeout,
+                    allow_redirects=allow_redirects,
+                    **kwargs,
+                )
+            except requests.RequestException as exc:
+                raise BackendError(f"Overleaf HTTP {method} {path} failed: {exc}") from exc
+            # Overleaf CE allows only 10 project ZIP downloads per minute, and a
+            # multi-file push needs one per operation, so wait out the limiter.
+            if (
+                response.status_code != 429
+                or not retry_rate_limit
+                or waited >= RATE_LIMIT_MAX_WAIT_SECONDS
+            ):
+                break
+            delay = self._retry_after_seconds(response)
+            response.close()
+            warn(f"Overleaf rate limit hit for {path}; retrying in {delay:.0f}s...")
+            time.sleep(delay)
+            waited += delay
         if 300 <= response.status_code < 400:
             raise BackendError(
                 f"Overleaf HTTP {method} {path} redirected unexpectedly to "
@@ -683,6 +730,14 @@ class HttpBackend:
                 f"{response.text[:500]}"
             )
         return response
+
+    @staticmethod
+    def _retry_after_seconds(response: requests.Response) -> float:
+        try:
+            delay = float(response.headers.get("Retry-After", ""))
+        except ValueError:
+            delay = 10.0
+        return min(max(delay, 1.0), 60.0)
 
     def _get_csrf_token(self, project_id: str) -> str:
         if self._csrf_cache is not None and self._csrf_cache[0] == project_id:

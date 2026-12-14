@@ -272,7 +272,7 @@ class SyncEngine:
                         previous=previous_remote,
                     )
                     journal.before_operation(journal_data, index)
-                    self._apply_push_plan(config, backend, [operation])
+                    self._apply_push_plan(config, backend, [operation], expected_remote)
                     journal.after_operation(journal_data, index)
                     previous_remote = expected_remote
                     expected_remote = self._expected_tree_after_operation(
@@ -483,25 +483,47 @@ class SyncEngine:
         config: Config,
         backend: OverleafBackend,
         operations: Iterable[PushOperation],
+        expected_remote: dict[str, str] | None = None,
     ) -> None:
+        expected_remote = expected_remote or {}
         for op in operations:
             parent = Path(op.path).parent.as_posix()
             if op.status != "D" and parent and parent != ".":
                 backend.create_folder(config.project.project_id, parent)
             if op.status == "A" or op.status == "M":
-                self._write_file(config, backend, op.path, op.is_text)
+                self._write_file(
+                    config,
+                    backend,
+                    op.path,
+                    op.is_text,
+                    expected_sha256=expected_remote.get(op.path),
+                )
             elif op.status == "D":
                 backend.delete_path(config.project.project_id, op.path)
             elif op.status.startswith("R") and op.old_path:
-                self._apply_rename(config, backend, op)
+                self._apply_rename(
+                    config,
+                    backend,
+                    op,
+                    expected_sha256=expected_remote.get(op.old_path),
+                )
             else:
                 raise BackendError(f"Unsupported push operation: {op}")
 
-    def _apply_rename(self, config: Config, backend: OverleafBackend, op: PushOperation) -> None:
+    def _apply_rename(
+        self,
+        config: Config,
+        backend: OverleafBackend,
+        op: PushOperation,
+        *,
+        expected_sha256: str | None = None,
+    ) -> None:
         assert op.old_path is not None
         try:
             backend.move_path(config.project.project_id, op.old_path, op.path)
-            self._write_file(config, backend, op.path, op.is_text)
+            self._write_file(
+                config, backend, op.path, op.is_text, expected_sha256=expected_sha256
+            )
             return
         except UnsupportedBackendOperation:
             warn(
@@ -524,10 +546,17 @@ class SyncEngine:
         backend: OverleafBackend,
         path: str,
         is_text: bool,
+        *,
+        expected_sha256: str | None = None,
     ) -> None:
         content = git_ops.read_ref_blob(self.repo_root, "HEAD", path)
         if is_text:
-            backend.write_text_file(config.project.project_id, path, content.decode("utf-8"))
+            backend.write_text_file(
+                config.project.project_id,
+                path,
+                content.decode("utf-8"),
+                expected_sha256=expected_sha256,
+            )
         else:
             backend.upload_binary_file(config.project.project_id, path, content)
 

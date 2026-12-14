@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,7 +9,7 @@ import pytest
 
 from ol_ce_sync.backends.http_backend import HttpBackend, HttpEntity
 from ol_ce_sync.config import default_config
-from ol_ce_sync.errors import BackendError
+from ol_ce_sync.errors import BackendError, RemoteChangedError
 
 
 def make_backend(tmp_path: Path) -> HttpBackend:
@@ -141,6 +142,7 @@ def test_write_existing_text_doc_uses_versioned_ot(tmp_path: Path) -> None:
         "args": [
             "doc1",
             {
+                "doc": "doc1",
                 "v": 7,
                 "op": [{"i": " updated", "p": 4}],
             },
@@ -169,6 +171,38 @@ def test_write_existing_text_refuses_unknown_ot_type(tmp_path: Path) -> None:
 
     with pytest.raises(BackendError, match="unsupported text OT type"):
         backend._write_text_doc_via_ot("project123", entity, "new text")
+
+
+def test_write_existing_text_refuses_when_live_doc_differs_from_baseline(
+    tmp_path: Path,
+) -> None:
+    backend = make_backend(tmp_path)
+    entity = HttpEntity(id="doc1", name="main.tex", type="doc", path="main.tex")
+    sent: list[str] = []
+
+    class FakeSocket:
+        def send(self, value: str) -> None:
+            sent.append(value)
+
+        def recv(self) -> str:
+            return '6:::1+[null,["base plus collaborator"],3,[],{},"sharejs-text-ot"]'
+
+        def close(self) -> None:
+            pass
+
+    backend._open_joined_socket = lambda project_id: (
+        FakeSocket(),
+        {"name": "joinProjectResponse"},
+    )
+
+    with pytest.raises(RemoteChangedError, match="No change was written"):
+        backend._write_text_doc_via_ot(
+            "project123",
+            entity,
+            "local text",
+            expected_sha256=sha256(b"base").hexdigest(),
+        )
+    assert not any("applyOtUpdate" in packet for packet in sent)
 
 
 def test_write_existing_text_refuses_non_bmp_insert(tmp_path: Path) -> None:
@@ -463,3 +497,37 @@ def test_request_rejects_unexpected_redirects(tmp_path: Path) -> None:
 
     with pytest.raises(BackendError, match="redirected unexpectedly"):
         backend._request("DELETE", "/project/project123/doc/doc-7")
+
+
+def test_zip_download_waits_out_overleaf_rate_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ol_ce_sync.backends.http_backend as http_backend
+
+    backend = make_backend(tmp_path)
+    statuses = [429, 429, 200]
+    sleeps: list[float] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+            self.headers = {"Retry-After": "7"}
+            self.text = ""
+
+        def close(self) -> None:
+            pass
+
+    class FakeSession:
+        def request(self, method: str, url: str, **kwargs) -> FakeResponse:
+            return FakeResponse(statuses.pop(0))
+
+    backend._require_session = lambda: FakeSession()
+    monkeypatch.setattr(http_backend.time, "sleep", sleeps.append)
+
+    response = backend._request("GET", "/project/p/download/zip", retry_rate_limit=True)
+
+    assert response.status_code == 200
+    assert sleeps == [7.0, 7.0]
+    statuses[:] = [429]
+    with pytest.raises(BackendError, match="HTTP 429"):
+        backend._request("GET", "/project/p")

@@ -58,7 +58,9 @@ class InMemoryOverleafBackend:
     def create_folder(self, project_id: str, path: str) -> None:
         self.ops.append(("mkdir", path))
 
-    def write_text_file(self, project_id: str, path: str, content: str) -> None:
+    def write_text_file(
+        self, project_id: str, path: str, content: str, *, expected_sha256: str | None = None
+    ) -> None:
         self.ops.append(("write_text", path))
         self.files[path] = content.encode("utf-8")
 

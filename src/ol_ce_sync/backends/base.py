@@ -28,8 +28,19 @@ class OverleafBackend(Protocol):
     def list_project_tree(self, project_id: str) -> ProjectTree:
         """Return a project tree listing."""
 
-    def write_text_file(self, project_id: str, path: str, content: str) -> None:
-        """Create or update an editable text document."""
+    def write_text_file(
+        self,
+        project_id: str,
+        path: str,
+        content: str,
+        *,
+        expected_sha256: str | None = None,
+    ) -> None:
+        """Create or update an editable text document.
+
+        When ``expected_sha256`` is given, the backend must refuse to write (raising
+        ``RemoteChangedError``) unless the live remote document still has that hash.
+        """
 
     def upload_binary_file(self, project_id: str, path: str, content: bytes) -> None:
         """Create or update a binary asset."""

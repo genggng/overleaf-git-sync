@@ -29,7 +29,9 @@ class FakeBackend:
     def list_project_tree(self, project_id: str) -> ProjectTree:
         return ProjectTree(entries=())
 
-    def write_text_file(self, project_id: str, path: str, content: str) -> None:
+    def write_text_file(
+        self, project_id: str, path: str, content: str, *, expected_sha256: str | None = None
+    ) -> None:
         raise AssertionError("unexpected write_text_file call")
 
     def upload_binary_file(self, project_id: str, path: str, content: bytes) -> None:
@@ -50,7 +52,9 @@ class RecordingBackend(FakeBackend):
         super().__init__(files)
         self.text_writes: dict[str, str] = {}
 
-    def write_text_file(self, project_id: str, path: str, content: str) -> None:
+    def write_text_file(
+        self, project_id: str, path: str, content: str, *, expected_sha256: str | None = None
+    ) -> None:
         self.text_writes[path] = content
         self.files[path] = content.encode("utf-8")
 
@@ -99,7 +103,9 @@ class FailingSecondWriteBackend(RecordingBackend):
         super().__init__(files)
         self.write_calls = 0
 
-    def write_text_file(self, project_id: str, path: str, content: str) -> None:
+    def write_text_file(
+        self, project_id: str, path: str, content: str, *, expected_sha256: str | None = None
+    ) -> None:
         self.write_calls += 1
         if self.write_calls == 2:
             raise RuntimeError("simulated second write failure")

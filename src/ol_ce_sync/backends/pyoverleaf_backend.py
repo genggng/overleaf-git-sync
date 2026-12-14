@@ -28,7 +28,14 @@ class PyOverleafBackend:
     def list_project_tree(self, project_id: str) -> ProjectTree:
         self._not_implemented()
 
-    def write_text_file(self, project_id: str, path: str, content: str) -> None:
+    def write_text_file(
+        self,
+        project_id: str,
+        path: str,
+        content: str,
+        *,
+        expected_sha256: str | None = None,
+    ) -> None:
         self._not_implemented()
 
     def upload_binary_file(self, project_id: str, path: str, content: bytes) -> None:
